@@ -74,6 +74,15 @@ jobs:
             sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle.kts
           fi
 
+          # Upgrade Kotlin Gradle plugin from 1.8.x to 1.9.24 (compatible with Flutter 3.27.4 / AGP 8.1).
+          if [ -f "android/settings.gradle" ]; then
+            sed -i -E 's/(id "org\.jetbrains\.kotlin\.android" version )"[^"]+"/\1"1.9.24"/g' android/settings.gradle
+            sed -i -E "s/(id 'org\.jetbrains\.kotlin\.android' version )'[^']+'/\1'1.9.24'/g" android/settings.gradle
+          fi
+          if [ -f "android/settings.gradle.kts" ]; then
+            sed -i -E 's/(id\("org\.jetbrains\.kotlin\.android"\) version )"[^"]+"/\1"1.9.24"/g' android/settings.gradle.kts
+          fi
+
       - name: Install Flutter dependencies
         run: flutter pub get
 
