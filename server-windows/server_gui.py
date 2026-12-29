@@ -533,8 +533,8 @@ class StreamConfig:
     monitor_index: int = 1
     display_mode: str = "duplicate"
     fps: int = 30
-    quality: int = 70
-    scale_label: str = "Max 1280px"
+    quality: int = 85
+    scale_label: str = "100% (Native)"
     draw_cursor: bool = True
     allow_touch: bool = True
     require_pin: bool = True
@@ -1035,12 +1035,12 @@ class DuoScreenEngine:
         if mode == "factor" and factor is not None and factor < 0.999:
             new_w = max(320, int(round(w * factor)))
             new_h = max(180, int(round(h * factor)))
-            return img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         if mode == "max_w" and max_w is not None and w > max_w:
             ratio = max_w / float(w)
             new_w = max_w
             new_h = max(180, int(round(h * ratio)))
-            return img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         return img
 
     def _capture_loop(self) -> None:
@@ -1098,6 +1098,9 @@ class DuoScreenEngine:
                         mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
 
                     shot = sct.grab(mon)
+                    if shot.width <= 0 or shot.height <= 0:
+                        self._stop_event.wait(0.05)
+                        continue
                     img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
                     if draw_cursor:
@@ -1109,7 +1112,9 @@ class DuoScreenEngine:
 
                     buf.seek(0)
                     buf.truncate(0)
-                    img.save(buf, format="JPEG", quality=quality, subsampling=1)
+                    # Use 4:4:4 chroma subsampling (0) for razor-sharp desktop text at high quality.
+                    chroma = 0 if quality >= 75 else 1
+                    img.save(buf, format="JPEG", quality=quality, subsampling=chroma)
                     jpeg_bytes = buf.getvalue()
 
                     self._seq_counter = (self._seq_counter + 1) & 0xFFFFFFFF
@@ -1240,7 +1245,7 @@ class DuoScreenEngine:
             self._handle_client,
             "0.0.0.0",
             port,
-            max_size=4 * 1024 * 1024,
+            max_size=8 * 1024 * 1024,
             ping_interval=15,
             ping_timeout=15,
             compression=None,  # JPEG is already compressed; skip deflate CPU overhead.
@@ -1885,7 +1890,7 @@ class DuoScreenApp(ctk.CTk):
         q_head.grid(row=5, column=0, padx=16, sticky="ew")
         ctk.CTkLabel(q_head, text="JPEG Quality", font=ctk.CTkFont(size=11), text_color="#CBD5E1").pack(side="left")
         self.quality_val_label = ctk.CTkLabel(
-            q_head, text="70%", font=ctk.CTkFont(size=11, weight="bold"), text_color="#38BDF8"
+            q_head, text="85%", font=ctk.CTkFont(size=11, weight="bold"), text_color="#38BDF8"
         )
         self.quality_val_label.pack(side="right")
 

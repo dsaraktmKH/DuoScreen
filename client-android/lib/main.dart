@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1179,10 +1180,18 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
   bool _connecting = true;
   bool _connected = false;
   bool _disposed = false;
+  bool _hasFrame = false;
   String? _statusMessage;
   String _serverName = '';
 
-  Uint8List? _currentFrame;
+  // Off-tree GPU image decoding pipeline: eliminates ImageCache bloat,
+  // 30 FPS widget rebuilds, black frames, and zoom gesture freezes.
+  final ValueNotifier<ui.Image?> _frameNotifier = ValueNotifier<ui.Image?>(null);
+  final ValueNotifier<String> _hudStatsNotifier = ValueNotifier<String>('');
+  final ValueNotifier<double> _zoomScaleNotifier = ValueNotifier<double>(1.0);
+  Uint8List? _pendingJpeg;
+  bool _decodingFrame = false;
+
   int _origWidth = 1920;
   int _origHeight = 1080;
   int _framesInWindow = 0;
@@ -1193,8 +1202,8 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
   int _activeMonitorIndex = 1;
   bool _allowTouch = true;
   int _targetFps = 30;
-  int _targetQuality = 70;
-  String _scaleLabel = 'Max 1280px';
+  int _targetQuality = 85;
+  String _scaleLabel = '100% (Native)';
 
   TouchMode _touchMode = TouchMode.touch;
   bool _hudVisible = true;
@@ -1202,29 +1211,53 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
   double _lastScrollAccum = 0.0;
   bool _dragActive = false;
   Offset? _lastNormPoint;
+  Offset _zoomDoubleTapPos = Offset.zero;
   final TransformationController _zoomController = TransformationController();
+
+  void _updateHudStatsText() {
+    final hostLabel = _serverName.isNotEmpty ? _serverName : widget.config.host;
+    final rttPart = _rttMs != null ? '  •  ${_rttMs}ms' : '';
+    _hudStatsNotifier.value =
+        '$hostLabel  •  ${_fps.toStringAsFixed(0)} FPS$rttPart';
+  }
+
+  void _onZoomMatrixChanged() {
+    final scale = _zoomController.value.getMaxScaleOnAxis();
+    if ((scale - _zoomScaleNotifier.value).abs() > 0.02) {
+      _zoomScaleNotifier.value = scale;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _zoomController.addListener(_onZoomMatrixChanged);
+    _updateHudStatsText();
     _enterImmersive();
     _connect();
     _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
-      setState(() {
-        _fps = _framesInWindow.toDouble();
-        _framesInWindow = 0;
-      });
+      if (_disposed) return;
+      _fps = _framesInWindow.toDouble();
+      _framesInWindow = 0;
+      _updateHudStatsText();
     });
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _pendingJpeg = null;
     _pingTimer?.cancel();
     _statsTimer?.cancel();
     _disconnectSocket();
+    _zoomController.removeListener(_onZoomMatrixChanged);
     _zoomController.dispose();
+    final oldImg = _frameNotifier.value;
+    _frameNotifier.value = null;
+    oldImg?.dispose();
+    _frameNotifier.dispose();
+    _hudStatsNotifier.dispose();
+    _zoomScaleNotifier.dispose();
     _exitImmersive();
     super.dispose();
   }
@@ -1245,6 +1278,7 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
   }
 
   Future<void> _toggleOrientation() async {
+    _zoomController.value = Matrix4.identity();
     setState(() => _landscapeLocked = !_landscapeLocked);
     if (_landscapeLocked) {
       await SystemChrome.setPreferredOrientations(const [
@@ -1356,32 +1390,79 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
   }
 
   void _handleBinaryFrame(Uint8List bytes) {
+    Uint8List jpeg;
     // Expect 14-byte header: b"DS" + seq(u32) + origW(u16) + origH(u16) + tsMs(u32)
     if (bytes.length > 14 && bytes[0] == 0x44 && bytes[1] == 0x53) {
       final header = ByteData.sublistView(bytes, 0, 14);
       final seq = header.getUint32(2, Endian.big);
       final origW = header.getUint16(6, Endian.big);
       final origH = header.getUint16(8, Endian.big);
-      final jpeg = Uint8List.sublistView(bytes, 14);
+      // Copy payload out of socket buffer so async codec decode is always safe.
+      jpeg = Uint8List.fromList(Uint8List.sublistView(bytes, 14));
 
-      // Acknowledge immediately so the server keeps latency minimal.
+      // Acknowledge immediately so server never buffers stale frames.
       _sendJson({'type': 'ack', 'seq': seq});
 
-      if (!mounted) return;
-      setState(() {
-        _currentFrame = jpeg;
-        if (origW > 0 && origH > 0) {
-          _origWidth = origW;
-          _origHeight = origH;
-        }
-        _framesInWindow++;
-      });
+      if (origW > 0 && origH > 0) {
+        _origWidth = origW;
+        _origHeight = origH;
+      }
     } else if (bytes.isNotEmpty) {
-      if (!mounted) return;
-      setState(() {
-        _currentFrame = bytes;
-        _framesInWindow++;
-      });
+      jpeg = Uint8List.fromList(bytes);
+    } else {
+      return;
+    }
+
+    // 1-slot latest-frame mailbox: drops obsolete frames during heavy decode.
+    _pendingJpeg = jpeg;
+    if (!_decodingFrame) {
+      _drainDecodeQueue();
+    }
+  }
+
+  Future<void> _drainDecodeQueue() async {
+    if (_decodingFrame || _disposed) return;
+    _decodingFrame = true;
+    try {
+      while (!_disposed && _pendingJpeg != null) {
+        final nextBytes = _pendingJpeg!;
+        _pendingJpeg = null;
+        ui.Codec? codec;
+        try {
+          codec = await ui.instantiateImageCodec(nextBytes);
+          final frameInfo = await codec.getNextFrame();
+          final newImage = frameInfo.image;
+
+          if (_disposed || !mounted) {
+            newImage.dispose();
+            break;
+          }
+
+          final oldImage = _frameNotifier.value;
+          _frameNotifier.value = newImage;
+          _framesInWindow++;
+
+          if (!_hasFrame) {
+            setState(() => _hasFrame = true);
+          }
+
+          // Dispose old GPU texture safely after the current frame finishes painting.
+          if (oldImage != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              oldImage.dispose();
+            });
+          }
+        } catch (_) {
+          // Ignore a corrupted/truncated JPEG frame without freezing the viewer.
+        } finally {
+          codec?.dispose();
+        }
+      }
+    } finally {
+      _decodingFrame = false;
+      if (!_disposed && _pendingJpeg != null) {
+        _drainDecodeQueue();
+      }
     }
   }
 
@@ -1401,30 +1482,27 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
           }
         }
         if (!mounted) return;
-        setState(() {
-          _serverName = (data['serverName'] ?? _serverName).toString();
-          _activeMonitorIndex =
-              (data['monitorIndex'] as num?)?.toInt() ?? _activeMonitorIndex;
-          _origWidth = (data['monitorWidth'] as num?)?.toInt() ?? _origWidth;
-          _origHeight = (data['monitorHeight'] as num?)?.toInt() ?? _origHeight;
-          _allowTouch = (data['allowTouch'] as bool?) ?? _allowTouch;
-          _targetFps = (data['fps'] as num?)?.toInt() ?? _targetFps;
-          _targetQuality = (data['quality'] as num?)?.toInt() ?? _targetQuality;
-          if (data['scale'] is String) {
-            _scaleLabel = data['scale'] as String;
-          }
-          if (parsedMonitors.isNotEmpty) {
-            _monitors = parsedMonitors;
-          }
-        });
+        _serverName = (data['serverName'] ?? _serverName).toString();
+        _activeMonitorIndex =
+            (data['monitorIndex'] as num?)?.toInt() ?? _activeMonitorIndex;
+        _origWidth = (data['monitorWidth'] as num?)?.toInt() ?? _origWidth;
+        _origHeight = (data['monitorHeight'] as num?)?.toInt() ?? _origHeight;
+        _allowTouch = (data['allowTouch'] as bool?) ?? _allowTouch;
+        _targetFps = (data['fps'] as num?)?.toInt() ?? _targetFps;
+        _targetQuality = (data['quality'] as num?)?.toInt() ?? _targetQuality;
+        if (data['scale'] is String) {
+          _scaleLabel = data['scale'] as String;
+        }
+        if (parsedMonitors.isNotEmpty) {
+          _monitors = parsedMonitors;
+        }
+        _updateHudStatsText();
       } else if (type == 'pong') {
         final sent = data['t'];
         if (sent is num) {
           final now = DateTime.now().millisecondsSinceEpoch;
-          final rtt = math.max(0, now - sent.toInt());
-          if (mounted) {
-            setState(() => _rttMs = rtt);
-          }
+          _rttMs = math.max(0, now - sent.toInt());
+          _updateHudStatsText();
         }
       } else if (type == 'auth_error') {
         _handleDisconnect(
@@ -1517,94 +1595,138 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
     int quality = _targetQuality;
     String scale = _scalePresets.contains(_scaleLabel)
         ? _scaleLabel
-        : 'Max 1280px';
+        : '100% (Native)';
 
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: _surfaceDark,
       isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'Stream Quality & Performance',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text('Target FPS'),
-                    Text(
-                      '$fps FPS',
-                      style: const TextStyle(
-                        color: _accentCyan,
-                        fontWeight: FontWeight.bold,
+        builder: (ctx, setSheetState) {
+          void applyPreset(int nextFps, int nextQ, String nextScale) {
+            setSheetState(() {
+              fps = nextFps;
+              quality = nextQ;
+              scale = nextScale;
+            });
+            _targetFps = nextFps;
+            _targetQuality = nextQ;
+            _scaleLabel = nextScale;
+            _sendJson({
+              'type': 'settings',
+              'fps': nextFps,
+              'quality': nextQ,
+              'scale': nextScale,
+            });
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Stream Quality & Sharpness',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => applyPreset(30, 90, '100% (Native)'),
+                          child: const Text('Ultra Sharp'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                Slider(
-                  value: fps.toDouble(),
-                  min: 5,
-                  max: 60,
-                  divisions: 55,
-                  onChanged: (v) => setSheetState(() => fps = v.round()),
-                  onChangeEnd: (v) {
-                    final next = v.round();
-                    setState(() => _targetFps = next);
-                    _sendJson({'type': 'settings', 'fps': next});
-                  },
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text('JPEG Quality'),
-                    Text(
-                      '$quality%',
-                      style: const TextStyle(
-                        color: _accentCyan,
-                        fontWeight: FontWeight.bold,
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => applyPreset(30, 82, '100% (Native)'),
+                          child: const Text('Balanced'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                Slider(
-                  value: quality.toDouble(),
-                  min: 20,
-                  max: 95,
-                  divisions: 75,
-                  onChanged: (v) => setSheetState(() => quality = v.round()),
-                  onChangeEnd: (v) {
-                    final next = v.round();
-                    setState(() => _targetQuality = next);
-                    _sendJson({'type': 'settings', 'quality': next});
-                  },
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  value: scale,
-                  decoration: const InputDecoration(labelText: 'Resolution Cap'),
-                  items: _scalePresets
-                      .map((s) => DropdownMenuItem(value: s, child: Text(s)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v == null) return;
-                    setSheetState(() => scale = v);
-                    setState(() => _scaleLabel = v);
-                    _sendJson({'type': 'settings', 'scale': v});
-                  },
-                ),
-              ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => applyPreset(45, 65, 'Max 1280px'),
+                          child: const Text('Fast'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Target FPS'),
+                      Text(
+                        '$fps FPS',
+                        style: const TextStyle(
+                          color: _accentCyan,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: fps.toDouble(),
+                    min: 5,
+                    max: 60,
+                    divisions: 55,
+                    onChanged: (v) => setSheetState(() => fps = v.round()),
+                    onChangeEnd: (v) {
+                      final next = v.round();
+                      _targetFps = next;
+                      _sendJson({'type': 'settings', 'fps': next});
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('JPEG Quality (75%+ = 4:4:4 sharp text)'),
+                      Text(
+                        '$quality%',
+                        style: const TextStyle(
+                          color: _accentCyan,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: quality.toDouble(),
+                    min: 20,
+                    max: 95,
+                    divisions: 75,
+                    onChanged: (v) => setSheetState(() => quality = v.round()),
+                    onChangeEnd: (v) {
+                      final next = v.round();
+                      _targetQuality = next;
+                      _sendJson({'type': 'settings', 'quality': next});
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    value: scale,
+                    decoration: const InputDecoration(labelText: 'Resolution Cap'),
+                    items: _scalePresets
+                        .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setSheetState(() => scale = v);
+                      _scaleLabel = v;
+                      _sendJson({'type': 'settings', 'scale': v});
+                    },
+                  ),
+                ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -1665,9 +1787,23 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
     );
   }
 
+  void _handleZoomDoubleTap(Offset focalPoint) {
+    final currentScale = _zoomController.value.getMaxScaleOnAxis();
+    if (currentScale > 1.2) {
+      _zoomController.value = Matrix4.identity();
+      return;
+    }
+    const targetScale = 2.5;
+    final dx = -focalPoint.dx * (targetScale - 1.0);
+    final dy = -focalPoint.dy * (targetScale - 1.0);
+    final matrix = Matrix4.identity()
+      ..translate(dx, dy)
+      ..scale(targetScale);
+    _zoomController.value = matrix;
+  }
+
   Widget _buildStreamSurface(Size size) {
-    final frame = _currentFrame;
-    if (frame == null) {
+    if (!_hasFrame) {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1703,21 +1839,48 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
       );
     }
 
-    final imageWidget = Image.memory(
-      frame,
-      gaplessPlayback: true,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.low,
-      width: size.width,
-      height: size.height,
+    // RepaintBoundary + ValueListenableBuilder<ui.Image?> ensures video frame updates
+    // NEVER rebuild InteractiveViewer or cancel active pinch/zoom gestures.
+    final rawFrameView = RepaintBoundary(
+      child: SizedBox(
+        width: size.width,
+        height: size.height,
+        child: ValueListenableBuilder<ui.Image?>(
+          valueListenable: _frameNotifier,
+          builder: (context, img, _) {
+            if (img == null) {
+              return const SizedBox.shrink();
+            }
+            return RawImage(
+              image: img,
+              fit: BoxFit.contain,
+              filterQuality: FilterQuality.medium,
+              alignment: Alignment.center,
+            );
+          },
+        ),
+      ),
     );
 
-    if (_touchMode == TouchMode.zoom) {
-      return InteractiveViewer(
-        transformationController: _zoomController,
-        minScale: 1.0,
-        maxScale: 5.0,
-        child: Center(child: imageWidget),
+    final isZoom = _touchMode == TouchMode.zoom;
+
+    // Keep InteractiveViewer mounted permanently so switching modes is instant & crash-free.
+    final viewer = InteractiveViewer(
+      transformationController: _zoomController,
+      panEnabled: isZoom,
+      scaleEnabled: isZoom,
+      minScale: 1.0,
+      maxScale: 6.0,
+      clipBehavior: Clip.hardEdge,
+      child: rawFrameView,
+    );
+
+    if (isZoom) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onDoubleTapDown: (d) => _zoomDoubleTapPos = d.localPosition,
+        onDoubleTap: () => _handleZoomDoubleTap(_zoomDoubleTapPos),
+        child: viewer,
       );
     }
 
@@ -1729,6 +1892,7 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
           _sendPointer('click', norm: norm);
         }
       },
+      onDoubleTap: () {},
       onDoubleTapDown: (details) {
         final norm = _normalizePoint(details.localPosition, size);
         if (norm != null) {
@@ -1787,7 +1951,7 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
           _lastNormPoint = null;
         }
       },
-      child: Center(child: imageWidget),
+      child: viewer,
     );
   }
 
@@ -1841,7 +2005,7 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
               _buildStreamSurface(size),
 
               // Disconnect overlay when frame exists but connection dropped
-              if (_currentFrame != null && !_connected && !_connecting)
+              if (_hasFrame && !_connected && !_connecting)
                 Positioned(
                   top: 64,
                   left: 20,
@@ -1915,13 +2079,15 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
                               ),
                             ),
                             const SizedBox(width: 8),
-                            Text(
-                              '${_serverName.isNotEmpty ? _serverName : widget.config.host}  •  ${_fps.toStringAsFixed(0)} FPS'
-                              '${_rttMs != null ? '  •  ${_rttMs}ms' : ''}',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFFE2E8F0),
+                            ValueListenableBuilder<String>(
+                              valueListenable: _hudStatsNotifier,
+                              builder: (context, text, _) => Text(
+                                text,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFFE2E8F0),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 12),
@@ -1997,6 +2163,55 @@ class _ScreenViewerScreenState extends State<ScreenViewerScreen> {
                     ),
                   ),
                 ),
+
+              // Zoom reset pill (Bottom-Left) shown when zoomed in
+              Positioned(
+                bottom: 14,
+                left: 14,
+                child: SafeArea(
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _zoomScaleNotifier,
+                    builder: (context, scale, _) {
+                      if (scale <= 1.05) return const SizedBox.shrink();
+                      return Material(
+                        color: const Color(0xCC0F172A),
+                        borderRadius: BorderRadius.circular(24),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(24),
+                          onTap: () {
+                            _zoomController.value = Matrix4.identity();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.zoom_out_map_rounded,
+                                  color: _accentCyan,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '${scale.toStringAsFixed(1)}×  Reset',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
 
               // Compact HUD Toggle Button (Bottom-Right)
               Positioned(
