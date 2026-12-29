@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -116,6 +117,27 @@ class ConnectionConfig {
   }
 }
 
+const int _defaultServerPort = 8765;
+const int _discoveryUdpPort = 8766;
+
+class DiscoveredServer {
+  final String host;
+  final int port;
+  final String name;
+  final bool? pinRequired; // null when discovered via TCP fallback
+  final bool viaUdp;
+
+  const DiscoveredServer({
+    required this.host,
+    required this.port,
+    required this.name,
+    this.pinRequired,
+    this.viaUdp = true,
+  });
+
+  String get key => '$host:$port';
+}
+
 class MonitorInfo {
   final int index;
   final String label;
@@ -198,6 +220,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
   String? _errorText;
   bool _loadingPrefs = true;
 
+  bool _searching = false;
+  String? _searchStatus;
+  int _searchGeneration = 0;
+  RawDatagramSocket? _udpSocket;
+  final List<DiscoveredServer> _discovered = [];
+
   @override
   void initState() {
     super.initState();
@@ -206,6 +234,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   @override
   void dispose() {
+    _searchGeneration++;
+    _udpSocket?.close();
+    _udpSocket = null;
     _hostCtrl.dispose();
     _portCtrl.dispose();
     _pinCtrl.dispose();
@@ -218,14 +249,277 @@ class _ConnectScreenState extends State<ConnectScreen> {
       final prefs = await SharedPreferences.getInstance();
       if (!mounted) return;
       _hostCtrl.text = prefs.getString('last_host') ?? '';
-      _portCtrl.text = (prefs.getInt('last_port') ?? 8765).toString();
+      _portCtrl.text = (prefs.getInt('last_port') ?? _defaultServerPort).toString();
       _pinCtrl.text = prefs.getString('last_pin') ?? '';
       _deviceCtrl.text = prefs.getString('device_name') ?? 'Android Phone';
     } finally {
       if (mounted) {
         setState(() => _loadingPrefs = false);
+        // Automatically look for DuoScreen servers on the same Wi-Fi.
+        _searchServers();
       }
     }
+  }
+
+  void _upsertDiscoveredServer(DiscoveredServer server) {
+    final idx = _discovered.indexWhere((s) => s.key == server.key);
+    if (idx >= 0) {
+      final existing = _discovered[idx];
+      // Prefer richer UDP metadata over TCP fallback entry.
+      if (server.viaUdp || !existing.viaUdp) {
+        _discovered[idx] = server;
+      }
+    } else {
+      _discovered.add(server);
+    }
+    _discovered.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  }
+
+  Future<void> _searchServers() async {
+    final gen = ++_searchGeneration;
+    _udpSocket?.close();
+    _udpSocket = null;
+
+    final port = int.tryParse(_portCtrl.text.trim()) ?? _defaultServerPort;
+    final scanPort = (port >= 1 && port <= 65535) ? port : _defaultServerPort;
+
+    if (mounted) {
+      setState(() {
+        _searching = true;
+        _discovered.clear();
+        _searchStatus = 'Searching Wi-Fi for DuoScreen servers...';
+      });
+    }
+
+    final broadcastTargets = <InternetAddress>{
+      InternetAddress('255.255.255.255'),
+    };
+    final subnetPrefixes = <String>[];
+    final ownIps = <String>{};
+
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+          ownIps.add(ip);
+          final parts = ip.split('.');
+          if (parts.length == 4) {
+            final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+            if (!subnetPrefixes.contains(prefix)) {
+              subnetPrefixes.add(prefix);
+            }
+            broadcastTargets.add(InternetAddress('$prefix.255'));
+          }
+        }
+      }
+    } catch (_) {}
+
+    // Layer 1: Fast UDP broadcast discovery on port 8766 (gets PC name & pinRequired).
+    RawDatagramSocket? udp;
+    try {
+      udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      udp.broadcastEnabled = true;
+      _udpSocket = udp;
+      final probeBytes = utf8.encode('{"type":"duoscreen_discover","v":1}');
+
+      udp.listen((RawSocketEvent event) {
+        if (event != RawSocketEvent.read || !mounted || gen != _searchGeneration) {
+          return;
+        }
+        final dg = udp?.receive();
+        if (dg == null) return;
+        try {
+          final raw = utf8.decode(dg.data, allowMalformed: true);
+          final json = jsonDecode(raw);
+          if (json is! Map<String, dynamic>) return;
+          if (json['type'] != 'duoscreen_server') return;
+          final host = (json['host'] ?? dg.address.address).toString().trim();
+          final p = (json['port'] as num?)?.toInt() ?? scanPort;
+          final name = (json['name'] ?? 'DuoScreen PC').toString().trim();
+          final pinReq = json['pinRequired'] as bool?;
+          if (host.isEmpty) return;
+          setState(() {
+            _upsertDiscoveredServer(
+              DiscoveredServer(
+                host: host,
+                port: p,
+                name: name.isEmpty ? 'DuoScreen PC' : name,
+                pinRequired: pinReq,
+                viaUdp: true,
+              ),
+            );
+            _searchStatus = 'Found ${_discovered.length} server(s).';
+          });
+        } catch (_) {}
+      });
+
+      void sendProbes() {
+        if (gen != _searchGeneration) return;
+        for (final target in broadcastTargets) {
+          try {
+            udp?.send(probeBytes, target, _discoveryUdpPort);
+          } catch (_) {}
+        }
+      }
+
+      sendProbes();
+      Timer(const Duration(milliseconds: 400), sendProbes);
+      Timer(const Duration(milliseconds: 1000), sendProbes);
+    } catch (_) {}
+
+    // Layer 2: Parallel TCP probe fallback on scanPort (finds server even if UDP 8766 is blocked).
+    if (subnetPrefixes.isNotEmpty) {
+      final candidates = <String>[];
+      final prefix = subnetPrefixes.first;
+      for (var i = 1; i <= 254; i++) {
+        final ip = '$prefix.$i';
+        if (!ownIps.contains(ip)) {
+          candidates.add(ip);
+        }
+      }
+      const batchSize = 32;
+      for (var start = 0; start < candidates.length; start += batchSize) {
+        if (!mounted || gen != _searchGeneration) break;
+        final end = math.min(start + batchSize, candidates.length);
+        final batch = candidates.sublist(start, end);
+        await Future.wait(
+          batch.map((ip) async {
+            if (gen != _searchGeneration) return;
+            if (_discovered.any((s) => s.host == ip && s.port == scanPort && s.viaUdp)) {
+              return;
+            }
+            Socket? sock;
+            try {
+              sock = await Socket.connect(
+                ip,
+                scanPort,
+                timeout: const Duration(milliseconds: 280),
+              );
+              if (mounted && gen == _searchGeneration) {
+                setState(() {
+                  _upsertDiscoveredServer(
+                    DiscoveredServer(
+                      host: ip,
+                      port: scanPort,
+                      name: 'DuoScreen Server',
+                      pinRequired: null,
+                      viaUdp: false,
+                    ),
+                  );
+                  _searchStatus = 'Found ${_discovered.length} server(s).';
+                });
+              }
+            } catch (_) {
+            } finally {
+              sock?.destroy();
+            }
+          }),
+        );
+      }
+    } else {
+      await Future.delayed(const Duration(milliseconds: 1800));
+    }
+
+    if (gen == _searchGeneration) {
+      udp?.close();
+      if (_udpSocket == udp) {
+        _udpSocket = null;
+      }
+      if (mounted) {
+        setState(() {
+          _searching = false;
+          _searchStatus = _discovered.isEmpty
+              ? 'No server found. Make sure Start Server is clicked and both devices share the same Wi-Fi.'
+              : 'Found ${_discovered.length} server(s) on your Wi-Fi.';
+        });
+      }
+    }
+  }
+
+  Future<void> _connectToDiscovered(DiscoveredServer server) async {
+    _hostCtrl.text = server.host;
+    _portCtrl.text = server.port.toString();
+    final deviceName = _deviceCtrl.text.trim().isEmpty
+        ? 'Android Phone'
+        : _deviceCtrl.text.trim();
+
+    if (server.pinRequired == false) {
+      _pinCtrl.text = '';
+      setState(() => _errorText = null);
+      await _launchViewer(
+        ConnectionConfig(
+          host: server.host,
+          port: server.port,
+          token: '',
+          deviceName: deviceName,
+          serverName: server.name,
+        ),
+      );
+      return;
+    }
+
+    // Prompt for pairing PIN (pre-filled with last saved PIN if user entered one).
+    final pinInputCtrl = TextEditingController(text: _pinCtrl.text.trim());
+    final submittedPin = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _surfaceDark,
+        title: Text('Connect to ${server.name}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${server.host}:${server.port}',
+              style: const TextStyle(color: _accentCyan, fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: pinInputCtrl,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                labelText: server.pinRequired == true
+                    ? 'Enter 6-digit Pairing PIN'
+                    : 'Pairing PIN (leave blank if off)',
+                prefixIcon: const Icon(Icons.lock_outline_rounded),
+              ),
+              onSubmitted: (val) => Navigator.of(ctx).pop(val.trim()),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(pinInputCtrl.text.trim()),
+            style: FilledButton.styleFrom(backgroundColor: _accentBlue),
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
+    );
+    pinInputCtrl.dispose();
+
+    if (submittedPin == null || !mounted) return;
+    _pinCtrl.text = submittedPin;
+    setState(() => _errorText = null);
+    await _launchViewer(
+      ConnectionConfig(
+        host: server.host,
+        port: server.port,
+        token: submittedPin,
+        deviceName: deviceName,
+        serverName: server.name,
+      ),
+    );
   }
 
   Future<void> _savePrefs(ConnectionConfig config) async {
@@ -307,24 +601,16 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         const SizedBox(height: 8),
-                        // Header Branding
+                        // Header Branding (matches Windows server logo)
                         Row(
                           children: [
-                            Container(
-                              width: 48,
-                              height: 48,
-                              decoration: BoxDecoration(
-                                gradient: const LinearGradient(
-                                  colors: [_accentBlue, _accentCyan],
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                ),
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: const Icon(
-                                Icons.cast_connected_rounded,
-                                color: Colors.white,
-                                size: 28,
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(14),
+                              child: Image.asset(
+                                'assets/duoscreen_logo.png',
+                                width: 52,
+                                height: 52,
+                                fit: BoxFit.cover,
                               ),
                             ),
                             const SizedBox(width: 14),
@@ -350,7 +636,194 @@ class _ConnectScreenState extends State<ConnectScreen> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 24),
+                        const SizedBox(height: 20),
+
+                        // LAN Server Auto-Discovery Card
+                        Container(
+                          padding: const EdgeInsets.all(18),
+                          decoration: BoxDecoration(
+                            color: _surfaceDark,
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(color: _borderDark),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  const Expanded(
+                                    child: Text(
+                                      'Find Server on Wi-Fi',
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFFF1F5F9),
+                                      ),
+                                    ),
+                                  ),
+                                  FilledButton.icon(
+                                    onPressed: _searching ? null : _searchServers,
+                                    icon: _searching
+                                        ? const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(Icons.search_rounded, size: 18),
+                                    label: Text(_searching ? 'Scanning...' : 'Search'),
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: _accentBlue,
+                                      foregroundColor: Colors.white,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 10,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (_searching) ...[
+                                const SizedBox(height: 10),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: const LinearProgressIndicator(
+                                    minHeight: 3,
+                                    backgroundColor: _surfaceElevated,
+                                    color: _accentCyan,
+                                  ),
+                                ),
+                              ],
+                              if (_searchStatus != null) ...[
+                                const SizedBox(height: 8),
+                                Text(
+                                  _searchStatus!,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: _discovered.isNotEmpty
+                                        ? _accentGreen
+                                        : const Color(0xFF94A3B8),
+                                  ),
+                                ),
+                              ],
+                              if (_discovered.isNotEmpty) ...[
+                                const SizedBox(height: 10),
+                                ..._discovered.map(
+                                  (srv) => Container(
+                                    margin: const EdgeInsets.only(bottom: 8),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 10,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _surfaceElevated,
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(color: _borderDark),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        ClipRRect(
+                                          borderRadius: BorderRadius.circular(9),
+                                          child: Image.asset(
+                                            'assets/duoscreen_logo.png',
+                                            width: 36,
+                                            height: 36,
+                                            fit: BoxFit.cover,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                srv.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Color(0xFFF1F5F9),
+                                                ),
+                                              ),
+                                              const SizedBox(height: 2),
+                                              Row(
+                                                children: [
+                                                  Text(
+                                                    '${srv.host}:${srv.port}',
+                                                    style: const TextStyle(
+                                                      fontSize: 12,
+                                                      color: _accentCyan,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 1,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: srv.pinRequired == false
+                                                          ? const Color(0xFF064E3B)
+                                                          : const Color(0xFF1E293B),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: Text(
+                                                      srv.pinRequired == false
+                                                          ? 'Open'
+                                                          : (srv.pinRequired == true
+                                                              ? 'PIN'
+                                                              : 'LAN'),
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: srv.pinRequired == false
+                                                            ? _accentGreen
+                                                            : _accentAmber,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        FilledButton(
+                                          onPressed: () => _connectToDiscovered(srv),
+                                          style: FilledButton.styleFrom(
+                                            backgroundColor: _accentBlue,
+                                            foregroundColor: Colors.white,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 14,
+                                              vertical: 10,
+                                            ),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius: BorderRadius.circular(10),
+                                            ),
+                                          ),
+                                          child: const Text(
+                                            'Connect',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 16),
 
                         // QR Scan Primary Action Card
                         Container(

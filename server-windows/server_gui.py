@@ -25,6 +25,7 @@ import queue
 import random
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -54,6 +55,11 @@ try:
 except ImportError:
     psutil = None
 
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None
+
 # Support both websockets >= 14 (websockets.asyncio.server) and 12–13 (websockets.server).
 try:
     from websockets.asyncio.server import serve as ws_serve
@@ -67,6 +73,7 @@ pyautogui.FAILSAFE = False
 APP_TITLE = "DuoScreen Server"
 APP_VERSION = "1.0.0"
 DEFAULT_PORT = 8765
+DISCOVERY_PORT = 8766
 FRAME_MAGIC = b"DS"
 FRAME_HEADER = struct.Struct(">2sIHHI")  # 14 bytes
 
@@ -128,6 +135,213 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class _DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("DeviceName", ctypes.c_wchar * 32),
+        ("DeviceString", ctypes.c_wchar * 128),
+        ("StateFlags", ctypes.c_uint32),
+        ("DeviceID", ctypes.c_wchar * 128),
+        ("DeviceKey", ctypes.c_wchar * 128),
+    ]
+
+
+DISPLAY_MODES: Dict[str, Tuple[str, str, int]] = {
+    "duplicate": ("Duplicate", "/clone", 0x00000002),
+    "extend": ("Extend", "/extend", 0x00000004),
+    "second_only": ("Second Only", "/external", 0x00000008),
+    "pc_only": ("PC Only", "/internal", 0x00000001),
+}
+
+_TOPOLOGY_ID_TO_MODE: Dict[int, str] = {
+    1: "pc_only",
+    2: "duplicate",
+    4: "extend",
+    8: "second_only",
+}
+
+_SDC_APPLY = 0x00000080
+_QDC_DATABASE_CURRENT = 0x00000004
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+
+class _DISPLAYCONFIG_PATH_SOURCE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint32),
+        ("modeInfoIdx", ctypes.c_uint32),
+        ("statusFlags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_RATIONAL(ctypes.Structure):
+    _fields_ = [("Numerator", ctypes.c_uint32), ("Denominator", ctypes.c_uint32)]
+
+
+class _DISPLAYCONFIG_PATH_TARGET_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", ctypes.c_uint32),
+        ("modeInfoIdx", ctypes.c_uint32),
+        ("outputTechnology", ctypes.c_uint32),
+        ("rotation", ctypes.c_uint32),
+        ("scaling", ctypes.c_uint32),
+        ("refreshRate", _DISPLAYCONFIG_RATIONAL),
+        ("scanLineOrdering", ctypes.c_uint32),
+        ("targetAvailable", ctypes.c_int32),
+        ("statusFlags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+    _fields_ = [
+        ("sourceInfo", _DISPLAYCONFIG_PATH_SOURCE_INFO),
+        ("targetInfo", _DISPLAYCONFIG_PATH_TARGET_INFO),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class _DISPLAYCONFIG_MODE_INFO(ctypes.Structure):
+    _fields_ = [("raw", ctypes.c_byte * 64)]
+
+
+def _create_mss() -> Any:
+    """Create an MSS capture instance (compatible with mss 9.x and 10.x+)."""
+    cls = getattr(mss, "MSS", None)
+    if cls is not None:
+        return cls()
+    return mss.mss()
+
+
+def get_current_display_mode() -> Optional[str]:
+    """Query Windows CCD for the active display topology (duplicate/extend/second_only/pc_only)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        n_paths = ctypes.c_uint32(0)
+        n_modes = ctypes.c_uint32(0)
+        rc = user32.GetDisplayConfigBufferSizes(
+            _QDC_DATABASE_CURRENT, ctypes.byref(n_paths), ctypes.byref(n_modes)
+        )
+        if rc != 0 or n_paths.value == 0:
+            return None
+        paths = (_DISPLAYCONFIG_PATH_INFO * n_paths.value)()
+        modes = (_DISPLAYCONFIG_MODE_INFO * n_modes.value)()
+        topo_id = ctypes.c_uint32(0)
+        rc = user32.QueryDisplayConfig(
+            _QDC_DATABASE_CURRENT,
+            ctypes.byref(n_paths),
+            paths,
+            ctypes.byref(n_modes),
+            modes,
+            ctypes.byref(topo_id),
+        )
+        if rc != 0:
+            return None
+        return _TOPOLOGY_ID_TO_MODE.get(int(topo_id.value))
+    except Exception:
+        return None
+
+
+def get_display_topology() -> Dict[str, Any]:
+    """Inspect physical/virtual monitors attached to Windows (including inactive targets)."""
+    if sys.platform != "win32":
+        return {"connected_count": 1, "active_desktops": 1, "primary_name": "Primary", "monitors": []}
+
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1
+    DISPLAY_DEVICE_PRIMARY_DEVICE = 0x4
+    DISPLAY_DEVICE_ACTIVE = 0x1
+    DISPLAY_DEVICE_ATTACHED = 0x2
+
+    user32 = ctypes.windll.user32
+    seen_ids = set()
+    monitors: List[Dict[str, Any]] = []
+    active_desktops = 0
+    primary_name = ""
+
+    i = 0
+    while True:
+        adapter = _DISPLAY_DEVICEW()
+        adapter.cb = ctypes.sizeof(adapter)
+        if not user32.EnumDisplayDevicesW(None, i, ctypes.byref(adapter), 0):
+            break
+        if adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP:
+            active_desktops += 1
+            if adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE:
+                primary_name = adapter.DeviceName
+
+        j = 0
+        while True:
+            mon = _DISPLAY_DEVICEW()
+            mon.cb = ctypes.sizeof(mon)
+            if not user32.EnumDisplayDevicesW(adapter.DeviceName, j, ctypes.byref(mon), 0):
+                break
+            if mon.StateFlags & (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED):
+                key = mon.DeviceID or mon.DeviceName
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    monitors.append(
+                        {
+                            "adapter": adapter.DeviceName,
+                            "name": mon.DeviceName,
+                            "description": mon.DeviceString,
+                            "active": bool(mon.StateFlags & DISPLAY_DEVICE_ACTIVE),
+                        }
+                    )
+            j += 1
+        i += 1
+
+    connected_count = max(len(monitors), active_desktops, 1)
+    return {
+        "connected_count": connected_count,
+        "active_desktops": max(active_desktops, 1),
+        "primary_name": primary_name,
+        "monitors": monitors,
+    }
+
+
+def switch_windows_display_mode(mode: str) -> Tuple[bool, str]:
+    """Switch Windows display topology using native SetDisplayConfig (DisplaySwitch.exe fallback)."""
+    if mode not in DISPLAY_MODES:
+        return False, f"Unknown display mode: {mode}"
+    if sys.platform != "win32":
+        return False, "Display switching is only available on Windows."
+
+    label, flag, topo_flag = DISPLAY_MODES[mode]
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetDisplayConfig.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    user32.SetDisplayConfig.restype = ctypes.c_long
+
+    rc = user32.SetDisplayConfig(0, None, 0, None, _SDC_APPLY | topo_flag)
+    if rc == 0:
+        return True, f"SetDisplayConfig applied: {label}"
+
+    # Fallback: launch DisplaySwitch.exe normally (without CREATE_NO_WINDOW).
+    try:
+        proc = subprocess.run(
+            ["DisplaySwitch.exe", flag],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return True, f"DisplaySwitch {flag} invoked (SetDisplayConfig rc={rc})"
+        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return False, f"SetDisplayConfig rc={rc}; DisplaySwitch {flag} failed: {detail}"
+    except Exception as exc:
+        return False, f"SetDisplayConfig rc={rc}; DisplaySwitch {flag} failed: {exc}"
+
+
 def get_cursor_position() -> Tuple[int, int]:
     """Return global cursor position in physical screen pixels."""
     if sys.platform == "win32":
@@ -141,6 +355,63 @@ def get_cursor_position() -> Tuple[int, int]:
 def generate_pin() -> str:
     """Generate a random 6-digit pairing PIN."""
     return f"{random.randint(0, 999999):06d}"
+
+
+STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_REG_NAME = "DuoScreenServer"
+
+
+def get_startup_command() -> str:
+    """Build the Windows Run command using .venv\\Scripts\\pythonw.exe when available."""
+    script_path = os.path.abspath(__file__)
+    script_dir = os.path.dirname(script_path)
+    venv_pythonw = os.path.join(script_dir, ".venv", "Scripts", "pythonw.exe")
+    if os.path.isfile(venv_pythonw):
+        exe_path = venv_pythonw
+    else:
+        exe_path = sys.executable
+        if exe_path.lower().endswith("python.exe"):
+            sibling_pythonw = exe_path[:-10] + "pythonw.exe"
+            if os.path.isfile(sibling_pythonw):
+                exe_path = sibling_pythonw
+    return f'"{exe_path}" "{script_path}" --autostart'
+
+
+def is_windows_startup_enabled() -> bool:
+    """Check whether DuoScreen Server is registered in HKCU Run startup."""
+    if sys.platform != "win32" or winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, STARTUP_REG_NAME)
+            return bool(str(val).strip())
+    except OSError:
+        return False
+
+
+def set_windows_startup_enabled(enabled: bool) -> Tuple[bool, str]:
+    """Enable or disable per-user Windows Startup launch via HKCU Run registry key."""
+    if sys.platform != "win32" or winreg is None:
+        return False, "Windows Startup registration is only supported on Windows."
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            STARTUP_REG_PATH,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                cmd = get_startup_command()
+                winreg.SetValueEx(key, STARTUP_REG_NAME, 0, winreg.REG_SZ, cmd)
+                return True, f"Enabled Windows Startup (auto-starts server on sign-in)."
+            else:
+                try:
+                    winreg.DeleteValue(key, STARTUP_REG_NAME)
+                except FileNotFoundError:
+                    pass
+                return True, "Disabled Windows Startup."
+    except OSError as exc:
+        return False, f"Failed to update Windows Startup setting: {exc}"
 
 
 def get_default_outbound_ip() -> Optional[str]:
@@ -233,12 +504,16 @@ def list_local_ipv4_addresses() -> List[Tuple[str, str]]:
 def enumerate_monitors() -> List[Dict[str, Any]]:
     """Return list of monitor descriptors from mss (index 0 = all combined)."""
     monitors: List[Dict[str, Any]] = []
-    with mss.mss() as sct:
+    with _create_mss() as sct:
         for idx, mon in enumerate(sct.monitors):
+            is_primary = bool(mon.get("is_primary", False))
             if idx == 0:
                 label = f"All Monitors ({mon['width']}x{mon['height']})"
             else:
-                label = f"Monitor {idx} ({mon['width']}x{mon['height']})"
+                tag = " - Primary" if is_primary else " - Secondary"
+                if len(sct.monitors) <= 2:
+                    tag = ""
+                label = f"Monitor {idx} ({mon['width']}x{mon['height']}){tag}"
             monitors.append(
                 {
                     "index": idx,
@@ -247,6 +522,7 @@ def enumerate_monitors() -> List[Dict[str, Any]]:
                     "top": int(mon["top"]),
                     "width": int(mon["width"]),
                     "height": int(mon["height"]),
+                    "is_primary": is_primary,
                 }
             )
     return monitors
@@ -255,6 +531,7 @@ def enumerate_monitors() -> List[Dict[str, Any]]:
 @dataclass
 class StreamConfig:
     monitor_index: int = 1
+    display_mode: str = "duplicate"
     fps: int = 30
     quality: int = 70
     scale_label: str = "Max 1280px"
@@ -300,13 +577,19 @@ class DuoScreenEngine:
         self._lock = threading.Lock()
         self.config = StreamConfig()
         self.monitors: List[Dict[str, Any]] = enumerate_monitors()
-        if len(self.monitors) > 1:
-            self.config.monitor_index = 1
+        self.topology: Dict[str, Any] = get_display_topology()
+        detected_mode = get_current_display_mode()
+        if detected_mode:
+            self.config.display_mode = detected_mode
+        elif self.topology["active_desktops"] >= 2:
+            self.config.display_mode = "extend"
         else:
-            self.config.monitor_index = 0
+            self.config.display_mode = "pc_only"
+        self.config.monitor_index = self._choose_monitor_for_mode(self.monitors, self.config.display_mode)
 
         self._running = False
         self._stop_event = threading.Event()
+        self._mss_dirty = threading.Event()
         self._frame_cond = threading.Condition()
         self._latest_frame: Optional[EncodedFrame] = None
         self._seq_counter = 0
@@ -314,6 +597,7 @@ class DuoScreenEngine:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server_thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
+        self._discovery_thread: Optional[threading.Thread] = None
         self._ws_server: Any = None
         self._clients: Dict[int, ClientSession] = {}
         self._clients_lock = threading.Lock()
@@ -341,17 +625,174 @@ class DuoScreenEngine:
         ts = datetime.now().strftime("%H:%M:%S")
         self._emit("log", f"[{ts}] [{level}] {message}")
 
+    def _choose_monitor_for_mode(self, monitors: List[Dict[str, Any]], mode: str) -> int:
+        physical = [m for m in monitors if m["index"] >= 1]
+        if not physical:
+            return 0
+        if mode == "extend" and len(physical) >= 2:
+            # Always prefer the non-primary (extended/virtual) monitor regardless of numbering.
+            non_primary = [m for m in physical if not m.get("is_primary")]
+            if non_primary:
+                return non_primary[0]["index"]
+            return physical[1]["index"]
+        # For duplicate, pc_only, or second_only, pick primary (or the only active monitor).
+        primary = [m for m in physical if m.get("is_primary")]
+        if primary:
+            return primary[0]["index"]
+        return physical[0]["index"]
+
     def refresh_monitors(self) -> List[Dict[str, Any]]:
         try:
             monitors = enumerate_monitors()
+            topology = get_display_topology()
+            detected_mode = get_current_display_mode()
             with self._lock:
                 self.monitors = monitors
+                self.topology = topology
+                if detected_mode:
+                    self.config.display_mode = detected_mode
                 if self.config.monitor_index >= len(monitors):
-                    self.config.monitor_index = 1 if len(monitors) > 1 else 0
+                    self.config.monitor_index = self._choose_monitor_for_mode(monitors, self.config.display_mode)
+            # Force the capture thread to recreate its MSS instance (mss 10+ caches monitors).
+            self._mss_dirty.set()
             return monitors
         except Exception as exc:
             self.log(f"Failed to enumerate monitors: {exc}", "ERROR")
             return self.monitors
+
+    def set_display_mode(self, mode: str) -> None:
+        """Apply duplicate, extend, second_only, or pc_only asynchronously."""
+        if mode not in DISPLAY_MODES:
+            return
+        threading.Thread(
+            target=self._apply_display_mode_worker,
+            args=(mode,),
+            name="DuoScreenDisplayMode",
+            daemon=True,
+        ).start()
+
+    def _apply_display_mode_worker(self, mode: str) -> None:
+        label, _flag, _topo = DISPLAY_MODES[mode]
+        topology = get_display_topology()
+        connected = int(topology.get("connected_count", 1))
+        with self._lock:
+            self.topology = topology
+
+        if mode in ("extend", "second_only") and connected < 2:
+            msg = (
+                f"Only 1 display detected on Windows. '{label}' needs a 2nd monitor, "
+                "HDMI dummy plug, or Virtual Display Driver."
+            )
+            self.log(msg, "WARN")
+            self._emit(
+                "display_mode_updated",
+                {
+                    "mode": self.config.display_mode,
+                    "monitor_index": self.config.monitor_index,
+                    "connected": connected,
+                    "note": "1 display detected — Extend / Second Only need a 2nd or virtual display.",
+                    "needs_virtual_tip": True,
+                    "ok": False,
+                },
+            )
+            return
+
+        if mode == "duplicate" and connected < 2:
+            monitors = self.refresh_monitors()
+            target_idx = self._choose_monitor_for_mode(monitors, "duplicate")
+            self.update_config(display_mode="duplicate", monitor_index=target_idx)
+            self.log("Duplicate Screen active: mirroring primary display to phone.")
+            self._emit(
+                "display_mode_updated",
+                {
+                    "mode": "duplicate",
+                    "monitor_index": target_idx,
+                    "connected": connected,
+                    "note": "Mirroring primary monitor to phone (1 display).",
+                    "needs_virtual_tip": False,
+                    "ok": True,
+                },
+            )
+            return
+
+        ok, detail = switch_windows_display_mode(mode)
+        if not ok:
+            self.log(detail, "ERROR")
+            self._emit(
+                "display_mode_updated",
+                {
+                    "mode": get_current_display_mode() or self.config.display_mode,
+                    "monitor_index": self.config.monitor_index,
+                    "connected": connected,
+                    "note": detail,
+                    "needs_virtual_tip": False,
+                    "ok": False,
+                },
+            )
+            return
+
+        self.log(detail)
+
+        # Poll Windows CCD until topology actually updates (up to ~3.5s).
+        actual_mode: Optional[str] = None
+        for _ in range(14):
+            time.sleep(0.25)
+            actual_mode = get_current_display_mode()
+            if actual_mode == mode:
+                break
+
+        # Extra settle time so mss reads the new monitor geometry cleanly.
+        time.sleep(0.35)
+        monitors = self.refresh_monitors()
+        physical_count = max(0, len(monitors) - 1)
+        effective_mode = actual_mode or self.config.display_mode
+        target_idx = self._choose_monitor_for_mode(monitors, effective_mode)
+
+        if actual_mode != mode:
+            actual_label = DISPLAY_MODES[actual_mode][0] if actual_mode in DISPLAY_MODES else str(actual_mode)
+            note = f"Windows stayed on {actual_label} instead of {label}. Check display driver."
+            self.log(note, "WARN")
+            self.update_config(display_mode=effective_mode, monitor_index=target_idx)
+            self._emit(
+                "display_mode_updated",
+                {
+                    "mode": effective_mode,
+                    "monitor_index": target_idx,
+                    "connected": max(self.topology.get("connected_count", 1), physical_count),
+                    "note": note,
+                    "needs_virtual_tip": False,
+                    "ok": False,
+                },
+            )
+            return
+
+        if mode == "extend":
+            note = (
+                f"Extend active — streaming Monitor {target_idx} "
+                f"({monitors[target_idx]['width']}x{monitors[target_idx]['height']})."
+                if 0 < target_idx < len(monitors)
+                else "Extend active."
+            )
+        elif mode == "second_only":
+            note = "Second Screen Only active — streaming external/virtual display."
+        elif mode == "pc_only":
+            note = "PC Only active — primary monitor restored."
+        else:
+            note = "Duplicate active — mirroring primary display to phone."
+
+        self.update_config(display_mode=mode, monitor_index=target_idx)
+        self.log(note)
+        self._emit(
+            "display_mode_updated",
+            {
+                "mode": mode,
+                "monitor_index": target_idx,
+                "connected": max(self.topology.get("connected_count", 1), physical_count),
+                "note": note,
+                "needs_virtual_tip": False,
+                "ok": True,
+            },
+        )
 
     def get_active_monitor(self) -> Dict[str, Any]:
         with self._lock:
@@ -369,7 +810,7 @@ class DuoScreenEngine:
                 if hasattr(self.config, key):
                     if getattr(self.config, key) != value:
                         setattr(self.config, key, value)
-                        if key in ("monitor_index", "allow_touch", "fps", "quality", "scale_label"):
+                        if key in ("monitor_index", "display_mode", "allow_touch", "fps", "quality", "scale_label"):
                             notify_clients = True
         if notify_clients and self._loop and self._running:
             asyncio.run_coroutine_threadsafe(self._broadcast_config(), self._loop)
@@ -386,6 +827,7 @@ class DuoScreenEngine:
                 "monitorIndex": mon["index"],
                 "monitorWidth": mon["width"],
                 "monitorHeight": mon["height"],
+                "displayMode": cfg.display_mode,
                 "monitors": [
                     {"index": m["index"], "label": m["label"], "width": m["width"], "height": m["height"]}
                     for m in monitors_copy
@@ -426,8 +868,86 @@ class DuoScreenEngine:
             name="DuoScreenWS",
             daemon=True,
         )
+        self._discovery_thread = threading.Thread(
+            target=self._discovery_loop,
+            args=(port,),
+            name="DuoScreenDiscovery",
+            daemon=True,
+        )
         self._capture_thread.start()
         self._server_thread.start()
+        self._discovery_thread.start()
+
+    def _resolve_ip_for_peer(self, peer_ip: str) -> str:
+        """Pick the local IPv4 address used to reach peer_ip (no packet sent)."""
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.connect((peer_ip, 9))
+                local_ip = probe.getsockname()[0]
+                if local_ip and not local_ip.startswith("127."):
+                    return local_ip
+            finally:
+                probe.close()
+        except OSError:
+            pass
+        return self._last_bind_host
+
+    def _discovery_loop(self, port: int) -> None:
+        """Respond to Android LAN UDP discovery probes on port 8766."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+            sock.settimeout(0.5)
+            self.log(f"LAN discovery responder active on UDP port {DISCOVERY_PORT}")
+        except OSError as exc:
+            self.log(f"LAN discovery UDP {DISCOVERY_PORT} unavailable (QR/TCP search still works): {exc}", "WARN")
+            sock.close()
+            return
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    continue
+                try:
+                    msg = json.loads(data.decode("utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if msg.get("type") != "duoscreen_discover":
+                    continue
+                with self._lock:
+                    pin_required = bool(self.config.require_pin and self.config.pin.strip())
+                    display_mode = self.config.display_mode
+                reply_host = self._resolve_ip_for_peer(addr[0])
+                reply = json.dumps(
+                    {
+                        "type": "duoscreen_server",
+                        "v": 1,
+                        "name": self._server_name,
+                        "host": reply_host,
+                        "port": port,
+                        "pinRequired": pin_required,
+                        "displayMode": display_mode,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                try:
+                    sock.sendto(reply, addr)
+                except OSError:
+                    pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def stop(self) -> None:
         if not self._running:
@@ -445,6 +965,8 @@ class DuoScreenEngine:
             self._server_thread.join(timeout=2.5)
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.0)
+        if self._discovery_thread and self._discovery_thread.is_alive():
+            self._discovery_thread.join(timeout=1.0)
 
         with self._clients_lock:
             self._clients.clear()
@@ -524,92 +1046,118 @@ class DuoScreenEngine:
     def _capture_loop(self) -> None:
         buf = io.BytesIO()
         last_stats_emit = time.monotonic()
+        sct: Any = None
 
         try:
-            with mss.mss() as sct:
-                while not self._stop_event.is_set():
-                    with self._clients_lock:
-                        has_authed_client = any(s.authenticated for s in self._clients.values())
-
-                    now = time.monotonic()
-                    if now - last_stats_emit >= 0.6:
-                        self._emit_stats(now)
-                        last_stats_emit = now
-
-                    if not has_authed_client:
-                        self._stop_event.wait(0.08)
-                        continue
-
-                    with self._lock:
-                        fps = max(1, min(60, int(self.config.fps)))
-                        quality = max(20, min(95, int(self.config.quality)))
-                        scale_label = self.config.scale_label
-                        draw_cursor = self.config.draw_cursor
-                        mon_idx = self.config.monitor_index
-
-                    interval = 1.0 / float(fps)
-                    t0 = time.perf_counter()
-
+            sct = _create_mss()
+            while not self._stop_event.is_set():
+                # Recreate MSS whenever display mode or monitor topology changes (mss 10+ caches monitors).
+                if self._mss_dirty.is_set():
+                    self._mss_dirty.clear()
                     try:
-                        if 0 <= mon_idx < len(sct.monitors):
-                            mon = sct.monitors[mon_idx]
-                        else:
-                            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-
-                        shot = sct.grab(mon)
-                        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-
-                        if draw_cursor:
-                            self._draw_cursor(img, mon)
-
-                        orig_w, orig_h = img.size
-                        img = self._resize_image(img, scale_label)
-                        out_w, out_h = img.size
-
-                        buf.seek(0)
-                        buf.truncate(0)
-                        img.save(buf, format="JPEG", quality=quality, subsampling=1)
-                        jpeg_bytes = buf.getvalue()
-
-                        self._seq_counter = (self._seq_counter + 1) & 0xFFFFFFFF
-                        ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
-                        header = FRAME_HEADER.pack(
-                            FRAME_MAGIC,
-                            self._seq_counter,
-                            min(orig_w, 65535),
-                            min(orig_h, 65535),
-                            ts_ms,
-                        )
-                        frame = EncodedFrame(
-                            seq=self._seq_counter,
-                            packet=header + jpeg_bytes,
-                            jpeg_bytes=len(jpeg_bytes),
-                            orig_w=orig_w,
-                            orig_h=orig_h,
-                            out_w=out_w,
-                            out_h=out_h,
-                            captured_at=time.monotonic(),
-                        )
-
-                        with self._frame_cond:
-                            self._latest_frame = frame
-                            self._frame_cond.notify_all()
-
-                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                        self._window_capture_ms_sum += elapsed_ms
-                        self._window_frames += 1
-
+                        if sct is not None:
+                            sct.close()
+                    except Exception:
+                        pass
+                    try:
+                        sct = _create_mss()
                     except Exception as exc:
-                        self.log(f"Capture error: {exc}", "WARN")
+                        self.log(f"Failed to refresh capture context: {exc}", "WARN")
+                        sct = None
                         self._stop_event.wait(0.25)
                         continue
 
-                    spent = time.perf_counter() - t0
-                    sleep_for = interval - spent
-                    if sleep_for > 0.001:
-                        self._stop_event.wait(sleep_for)
+                with self._clients_lock:
+                    has_authed_client = any(s.authenticated for s in self._clients.values())
+
+                now = time.monotonic()
+                if now - last_stats_emit >= 0.6:
+                    self._emit_stats(now)
+                    last_stats_emit = now
+
+                if not has_authed_client:
+                    self._stop_event.wait(0.08)
+                    continue
+
+                with self._lock:
+                    fps = max(1, min(60, int(self.config.fps)))
+                    quality = max(20, min(95, int(self.config.quality)))
+                    scale_label = self.config.scale_label
+                    draw_cursor = self.config.draw_cursor
+                    mon_idx = self.config.monitor_index
+
+                interval = 1.0 / float(fps)
+                t0 = time.perf_counter()
+
+                try:
+                    if sct is None:
+                        sct = _create_mss()
+                    if 0 <= mon_idx < len(sct.monitors):
+                        mon = sct.monitors[mon_idx]
+                    else:
+                        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+
+                    shot = sct.grab(mon)
+                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+                    if draw_cursor:
+                        self._draw_cursor(img, mon)
+
+                    orig_w, orig_h = img.size
+                    img = self._resize_image(img, scale_label)
+                    out_w, out_h = img.size
+
+                    buf.seek(0)
+                    buf.truncate(0)
+                    img.save(buf, format="JPEG", quality=quality, subsampling=1)
+                    jpeg_bytes = buf.getvalue()
+
+                    self._seq_counter = (self._seq_counter + 1) & 0xFFFFFFFF
+                    ts_ms = int(time.time() * 1000) & 0xFFFFFFFF
+                    header = FRAME_HEADER.pack(
+                        FRAME_MAGIC,
+                        self._seq_counter,
+                        min(orig_w, 65535),
+                        min(orig_h, 65535),
+                        ts_ms,
+                    )
+                    frame = EncodedFrame(
+                        seq=self._seq_counter,
+                        packet=header + jpeg_bytes,
+                        jpeg_bytes=len(jpeg_bytes),
+                        orig_w=orig_w,
+                        orig_h=orig_h,
+                        out_w=out_w,
+                        out_h=out_h,
+                        captured_at=time.monotonic(),
+                    )
+
+                    with self._frame_cond:
+                        self._latest_frame = frame
+                        self._frame_cond.notify_all()
+
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self._window_capture_ms_sum += elapsed_ms
+                    self._window_frames += 1
+
+                except Exception as exc:
+                    self.log(f"Capture error (reinitializing display capture): {exc}", "WARN")
+                    self._mss_dirty.set()
+                    self._stop_event.wait(0.25)
+                    continue
+
+                spent = time.perf_counter() - t0
+                sleep_for = interval - spent
+                if sleep_for > 0.001:
+                    self._stop_event.wait(sleep_for)
         except Exception as exc:
             self.log(f"Fatal capture thread error: {exc}", "ERROR")
+        finally:
+            try:
+                if sct is not None:
+                    sct.close()
+            except Exception:
+                pass
 
     def _emit_stats(self, now: float) -> None:
         dt = max(0.001, now - self._window_start)
@@ -850,6 +1398,11 @@ class DuoScreenEngine:
                     self.update_config(monitor_index=idx)
                     self._emit("monitor_changed", idx)
                     self.log(f"{session.device_name} switched to monitor {idx}")
+            elif msg_type == "display_mode":
+                mode = str(data.get("mode", "")).strip()
+                if mode in DISPLAY_MODES:
+                    self.log(f"{session.device_name} requested display mode: {DISPLAY_MODES[mode][0]}")
+                    self.set_display_mode(mode)
             elif msg_type == "settings":
                 updates: Dict[str, Any] = {}
                 if isinstance(data.get("fps"), (int, float)):
@@ -944,31 +1497,54 @@ class DuoScreenEngine:
 class DuoScreenApp(ctk.CTk):
     """Modern dark CustomTkinter desktop UI for DuoScreen Server."""
 
-    def __init__(self) -> None:
+    def __init__(self, autostart: bool = False) -> None:
         super().__init__()
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self.title(f"{APP_TITLE} v{APP_VERSION}")
-        self.geometry("1040x710")
-        self.minsize(940, 640)
+        self.geometry("1100x800")
+        self.minsize(1000, 720)
         self.configure(fg_color="#0B1120")
 
+        self._autostart = autostart
         self._ui_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue(maxsize=500)
         self.engine = DuoScreenEngine(self._ui_queue)
 
         self._ip_entries: List[Tuple[str, str]] = list_local_ipv4_addresses()
         self._selected_ip: str = self._ip_entries[0][1]
         self._qr_ctk_image: Optional[ctk.CTkImage] = None
+        self._logo_ctk_image: Optional[ctk.CTkImage] = None
         self._copy_reset_after: Optional[str] = None
 
+        self._load_app_logo()
         self._build_layout()
         self._update_qr_and_url()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(150, self._poll_ui_events)
-        self.engine.log("Ready. Click 'Start Server' and scan the QR code with the DuoScreen Android app.")
+        if self._autostart:
+            self.engine.log("Launched at Windows Startup — auto-starting server...")
+            self.after(600, self._start_server_if_stopped)
+        else:
+            self.engine.log("Ready. Click 'Start Server' and scan the QR code with the DuoScreen Android app.")
 
     # ---------- UI Construction ----------
+
+    def _load_app_logo(self) -> None:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        ico_path = os.path.join(script_dir, "duoscreen_logo.ico")
+        png_path = os.path.join(script_dir, "duoscreen_logo.png")
+        if os.path.isfile(ico_path) and sys.platform == "win32":
+            try:
+                self.iconbitmap(ico_path)
+            except Exception:
+                pass
+        if os.path.isfile(png_path):
+            try:
+                pil_logo = Image.open(png_path).convert("RGBA")
+                self._logo_ctk_image = ctk.CTkImage(light_image=pil_logo, dark_image=pil_logo, size=(38, 38))
+            except Exception:
+                self._logo_ctk_image = None
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -981,6 +1557,8 @@ class DuoScreenApp(ctk.CTk):
 
         brand_frame = ctk.CTkFrame(header, fg_color="transparent")
         brand_frame.grid(row=0, column=0, padx=22, pady=14, sticky="w")
+        if self._logo_ctk_image is not None:
+            ctk.CTkLabel(brand_frame, text="", image=self._logo_ctk_image).pack(side="left", padx=(0, 12))
         ctk.CTkLabel(
             brand_frame,
             text="DuoScreen",
@@ -1023,7 +1601,7 @@ class DuoScreenApp(ctk.CTk):
 
         # Main Content Grid (2 columns)
         body = ctk.CTkFrame(self, fg_color="transparent")
-        body.grid(row=1, column=0, padx=18, pady=16, sticky="nsew")
+        body.grid(row=1, column=0, padx=16, pady=10, sticky="nsew")
         body.grid_columnconfigure(0, weight=5)
         body.grid_columnconfigure(1, weight=6)
         body.grid_rowconfigure(0, weight=1)
@@ -1180,22 +1758,90 @@ class DuoScreenApp(ctk.CTk):
 
         # Controls Card
         ctrl = ctk.CTkFrame(right, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1E293B")
-        ctrl.grid(row=0, column=0, pady=(0, 12), sticky="ew")
+        ctrl.grid(row=0, column=0, pady=(0, 8), sticky="ew")
         ctrl.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             ctrl,
             text="Display & Stream Controls",
-            font=ctk.CTkFont(size=16, weight="bold"),
+            font=ctk.CTkFont(size=15, weight="bold"),
             text_color="#F1F5F9",
-        ).grid(row=0, column=0, padx=18, pady=(16, 10), sticky="w")
+        ).grid(row=0, column=0, padx=16, pady=(10, 6), sticky="w")
+
+        # Display Mode Selector (Duplicate / Extend / Second Only / PC Only)
+        mode_wrap = ctk.CTkFrame(ctrl, fg_color="#0F172A", corner_radius=10)
+        mode_wrap.grid(row=1, column=0, padx=16, pady=(0, 6), sticky="ew")
+        mode_wrap.grid_columnconfigure(0, weight=1)
+
+        mode_head = ctk.CTkFrame(mode_wrap, fg_color="transparent")
+        mode_head.grid(row=0, column=0, padx=10, pady=(6, 2), sticky="ew")
+        ctk.CTkLabel(
+            mode_head,
+            text="Screen Mode",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#CBD5E1",
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            mode_head,
+            text="Virtual Display Guide",
+            width=128,
+            height=20,
+            corner_radius=6,
+            fg_color="#1E293B",
+            hover_color="#334155",
+            font=ctk.CTkFont(size=10),
+            text_color="#38BDF8",
+            command=self._show_virtual_display_guide,
+        ).pack(side="right")
+
+        mode_btns = ctk.CTkFrame(mode_wrap, fg_color="transparent")
+        mode_btns.grid(row=1, column=0, padx=8, pady=(2, 4), sticky="ew")
+        mode_btns.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        self.mode_buttons: Dict[str, ctk.CTkButton] = {}
+        mode_specs = [
+            ("duplicate", "Duplicate"),
+            ("extend", "Extend"),
+            ("second_only", "Second Only"),
+            ("pc_only", "PC Only"),
+        ]
+        for col, (key, text) in enumerate(mode_specs):
+            btn = ctk.CTkButton(
+                mode_btns,
+                text=text,
+                height=30,
+                corner_radius=8,
+                font=ctk.CTkFont(size=12, weight="bold"),
+                command=lambda m=key: self._on_display_mode_clicked(m),
+            )
+            btn.grid(row=0, column=col, padx=3, sticky="ew")
+            self.mode_buttons[key] = btn
+
+        connected = int(self.engine.topology.get("connected_count", 1))
+        initial_note = (
+            f"Detected {connected} display(s) — Extend & Second Only are ready."
+            if connected >= 2
+            else "1 display detected — Duplicate works now; Extend / Second Only need a 2nd or virtual display."
+        )
+        self.mode_note_label = ctk.CTkLabel(
+            mode_wrap,
+            text=initial_note,
+            font=ctk.CTkFont(size=11),
+            text_color="#94A3B8" if connected >= 2 else "#FBBF24",
+            anchor="w",
+            wraplength=490,
+            justify="left",
+        )
+        self.mode_note_label.grid(row=2, column=0, padx=10, pady=(0, 6), sticky="ew")
+        self._highlight_display_mode(self.engine.config.display_mode)
 
         # Monitor selector
         mon_row = ctk.CTkFrame(ctrl, fg_color="transparent")
-        mon_row.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="ew")
+        mon_row.grid(row=2, column=0, padx=16, pady=(0, 6), sticky="ew")
         mon_row.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(mon_row, text="Capture Display", font=ctk.CTkFont(size=12), text_color="#CBD5E1").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4)
+        ctk.CTkLabel(mon_row, text="Capture Display", font=ctk.CTkFont(size=11), text_color="#CBD5E1").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 2)
         )
         mon_labels = [m["label"] for m in self.engine.monitors]
         self.monitor_menu = ctk.CTkOptionMenu(
@@ -1205,7 +1851,7 @@ class DuoScreenApp(ctk.CTk):
             fg_color="#1E293B",
             button_color="#334155",
             button_hover_color="#475569",
-            height=34,
+            height=30,
         )
         default_idx = self.engine.config.monitor_index
         if 0 <= default_idx < len(mon_labels):
@@ -1215,7 +1861,7 @@ class DuoScreenApp(ctk.CTk):
             mon_row,
             text="Detect",
             width=74,
-            height=34,
+            height=30,
             fg_color="#1E293B",
             hover_color="#334155",
             command=self._refresh_monitors,
@@ -1223,36 +1869,36 @@ class DuoScreenApp(ctk.CTk):
 
         # FPS Slider
         fps_head = ctk.CTkFrame(ctrl, fg_color="transparent")
-        fps_head.grid(row=2, column=0, padx=18, sticky="ew")
-        ctk.CTkLabel(fps_head, text="Target Frame Rate", font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(side="left")
-        self.fps_val_label = ctk.CTkLabel(fps_head, text="30 FPS", font=ctk.CTkFont(size=12, weight="bold"), text_color="#38BDF8")
+        fps_head.grid(row=3, column=0, padx=16, sticky="ew")
+        ctk.CTkLabel(fps_head, text="Target Frame Rate", font=ctk.CTkFont(size=11), text_color="#CBD5E1").pack(side="left")
+        self.fps_val_label = ctk.CTkLabel(fps_head, text="30 FPS", font=ctk.CTkFont(size=11, weight="bold"), text_color="#38BDF8")
         self.fps_val_label.pack(side="right")
 
         self.fps_slider = ctk.CTkSlider(
-            ctrl, from_=5, to=60, number_of_steps=55, command=self._on_fps_changed
+            ctrl, from_=5, to=60, number_of_steps=55, height=16, command=self._on_fps_changed
         )
         self.fps_slider.set(self.engine.config.fps)
-        self.fps_slider.grid(row=3, column=0, padx=18, pady=(4, 12), sticky="ew")
+        self.fps_slider.grid(row=4, column=0, padx=16, pady=(2, 6), sticky="ew")
 
         # Quality Slider
         q_head = ctk.CTkFrame(ctrl, fg_color="transparent")
-        q_head.grid(row=4, column=0, padx=18, sticky="ew")
-        ctk.CTkLabel(q_head, text="JPEG Quality", font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(side="left")
+        q_head.grid(row=5, column=0, padx=16, sticky="ew")
+        ctk.CTkLabel(q_head, text="JPEG Quality", font=ctk.CTkFont(size=11), text_color="#CBD5E1").pack(side="left")
         self.quality_val_label = ctk.CTkLabel(
-            q_head, text="70%", font=ctk.CTkFont(size=12, weight="bold"), text_color="#38BDF8"
+            q_head, text="70%", font=ctk.CTkFont(size=11, weight="bold"), text_color="#38BDF8"
         )
         self.quality_val_label.pack(side="right")
 
         self.quality_slider = ctk.CTkSlider(
-            ctrl, from_=20, to=95, number_of_steps=75, command=self._on_quality_changed
+            ctrl, from_=20, to=95, number_of_steps=75, height=16, command=self._on_quality_changed
         )
         self.quality_slider.set(self.engine.config.quality)
-        self.quality_slider.grid(row=5, column=0, padx=18, pady=(4, 12), sticky="ew")
+        self.quality_slider.grid(row=6, column=0, padx=16, pady=(2, 6), sticky="ew")
 
         # Resolution Scale
         scale_row = ctk.CTkFrame(ctrl, fg_color="transparent")
-        scale_row.grid(row=6, column=0, padx=18, pady=(0, 14), sticky="ew")
-        ctk.CTkLabel(scale_row, text="Output Resolution Cap", font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(
+        scale_row.grid(row=7, column=0, padx=16, pady=(0, 8), sticky="ew")
+        ctk.CTkLabel(scale_row, text="Output Resolution Cap", font=ctk.CTkFont(size=11), text_color="#CBD5E1").pack(
             side="left"
         )
         self.scale_menu = ctk.CTkOptionMenu(
@@ -1260,6 +1906,7 @@ class DuoScreenApp(ctk.CTk):
             values=list(SCALE_OPTIONS.keys()),
             command=self._on_scale_selected,
             width=150,
+            height=28,
             fg_color="#1E293B",
             button_color="#334155",
             button_hover_color="#475569",
@@ -1267,10 +1914,10 @@ class DuoScreenApp(ctk.CTk):
         self.scale_menu.set(self.engine.config.scale_label)
         self.scale_menu.pack(side="right")
 
-        # Feature Toggles
+        # Feature Toggles (2x2 balanced grid)
         toggles = ctk.CTkFrame(ctrl, fg_color="#0F172A", corner_radius=10)
-        toggles.grid(row=7, column=0, padx=18, pady=(0, 16), sticky="ew")
-        toggles.grid_columnconfigure((0, 1, 2), weight=1)
+        toggles.grid(row=8, column=0, padx=16, pady=(0, 10), sticky="ew")
+        toggles.grid_columnconfigure((0, 1), weight=1)
 
         self.cursor_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
@@ -1279,7 +1926,7 @@ class DuoScreenApp(ctk.CTk):
             variable=self.cursor_var,
             font=ctk.CTkFont(size=12),
             command=lambda: self.engine.update_config(draw_cursor=self.cursor_var.get()),
-        ).grid(row=0, column=0, padx=12, pady=12, sticky="w")
+        ).grid(row=0, column=0, padx=12, pady=(7, 4), sticky="w")
 
         self.touch_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
@@ -1288,7 +1935,7 @@ class DuoScreenApp(ctk.CTk):
             variable=self.touch_var,
             font=ctk.CTkFont(size=12),
             command=lambda: self.engine.update_config(allow_touch=self.touch_var.get()),
-        ).grid(row=0, column=1, padx=12, pady=12, sticky="w")
+        ).grid(row=0, column=1, padx=12, pady=(7, 4), sticky="w")
 
         self.adaptive_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
@@ -1297,28 +1944,39 @@ class DuoScreenApp(ctk.CTk):
             variable=self.adaptive_var,
             font=ctk.CTkFont(size=12),
             command=lambda: self.engine.update_config(adaptive_backpressure=self.adaptive_var.get()),
-        ).grid(row=0, column=2, padx=12, pady=12, sticky="w")
+        ).grid(row=1, column=0, padx=12, pady=(4, 7), sticky="w")
+
+        self.startup_var = ctk.BooleanVar(value=is_windows_startup_enabled())
+        self.startup_switch = ctk.CTkSwitch(
+            toggles,
+            text="Run at Startup",
+            variable=self.startup_var,
+            font=ctk.CTkFont(size=12),
+            command=self._on_startup_toggle,
+        )
+        self.startup_switch.grid(row=1, column=1, padx=12, pady=(4, 7), sticky="w")
 
         # Live Telemetry Card
         tel = ctk.CTkFrame(right, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1E293B")
         tel.grid(row=1, column=0, sticky="nsew")
         tel.grid_columnconfigure((0, 1, 2), weight=1)
+        tel.grid_rowconfigure((1, 2), weight=1)
 
         ctk.CTkLabel(
             tel,
             text="Live Stream Telemetry",
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=ctk.CTkFont(size=14, weight="bold"),
             text_color="#F1F5F9",
-        ).grid(row=0, column=0, columnspan=2, padx=18, pady=(14, 6), sticky="w")
+        ).grid(row=0, column=0, columnspan=2, padx=16, pady=(10, 4), sticky="w")
 
         self.client_label = ctk.CTkLabel(
             tel,
             text="Client: None",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
             text_color="#94A3B8",
             anchor="e",
         )
-        self.client_label.grid(row=0, column=2, padx=18, pady=(14, 6), sticky="e")
+        self.client_label.grid(row=0, column=2, padx=16, pady=(10, 4), sticky="e")
 
         self.stat_fps = self._create_stat_tile(tel, 1, 0, "FPS", "0.0")
         self.stat_bw = self._create_stat_tile(tel, 1, 1, "BANDWIDTH", "0.0 Mbps")
@@ -1328,51 +1986,51 @@ class DuoScreenApp(ctk.CTk):
         self.stat_cap = self._create_stat_tile(tel, 2, 2, "CAPTURE", "0 ms")
 
     def _create_stat_tile(self, parent: ctk.CTkFrame, row: int, col: int, title: str, initial: str) -> ctk.CTkLabel:
-        tile = ctk.CTkFrame(parent, fg_color="#0F172A", corner_radius=10)
-        tile.grid(row=row, column=col, padx=(16 if col == 0 else 6, 16 if col == 2 else 6), pady=6, sticky="nsew")
-        ctk.CTkLabel(tile, text=title, font=ctk.CTkFont(size=10, weight="bold"), text_color="#64748B").pack(
-            anchor="w", padx=12, pady=(8, 0)
+        tile = ctk.CTkFrame(parent, fg_color="#0F172A", corner_radius=9)
+        tile.grid(row=row, column=col, padx=(14 if col == 0 else 5, 14 if col == 2 else 5), pady=(3, 7 if row == 2 else 3), sticky="nsew")
+        ctk.CTkLabel(tile, text=title, font=ctk.CTkFont(size=9, weight="bold"), text_color="#64748B").pack(
+            anchor="w", padx=10, pady=(6, 0)
         )
         val = ctk.CTkLabel(
             tile,
             text=initial,
-            font=ctk.CTkFont(family="Consolas", size=16, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=14, weight="bold"),
             text_color="#E2E8F0",
         )
-        val.pack(anchor="w", padx=12, pady=(2, 10))
+        val.pack(anchor="w", padx=10, pady=(1, 6))
         return val
 
     def _build_log_panel(self) -> None:
         log_card = ctk.CTkFrame(self, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1E293B")
-        log_card.grid(row=2, column=0, padx=18, pady=(0, 16), sticky="ew")
+        log_card.grid(row=2, column=0, padx=16, pady=(0, 10), sticky="ew")
         log_card.grid_columnconfigure(0, weight=1)
 
         head = ctk.CTkFrame(log_card, fg_color="transparent")
-        head.grid(row=0, column=0, padx=16, pady=(10, 4), sticky="ew")
-        ctk.CTkLabel(head, text="Activity Log", font=ctk.CTkFont(size=13, weight="bold"), text_color="#CBD5E1").pack(
+        head.grid(row=0, column=0, padx=14, pady=(6, 2), sticky="ew")
+        ctk.CTkLabel(head, text="Activity Log", font=ctk.CTkFont(size=12, weight="bold"), text_color="#CBD5E1").pack(
             side="left"
         )
         ctk.CTkButton(
             head,
             text="Clear",
-            width=62,
-            height=24,
+            width=58,
+            height=22,
             fg_color="#1E293B",
             hover_color="#334155",
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10),
             command=self._clear_log,
         ).pack(side="right")
 
         self.log_box = ctk.CTkTextbox(
             log_card,
-            height=110,
+            height=78,
             fg_color="#090D16",
             text_color="#CBD5E1",
             font=ctk.CTkFont(family="Consolas", size=11),
             corner_radius=8,
             state="disabled",
         )
-        self.log_box.grid(row=1, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.log_box.grid(row=1, column=0, padx=12, pady=(0, 8), sticky="ew")
 
     # ---------- Event Handlers ----------
 
@@ -1385,6 +2043,20 @@ class DuoScreenApp(ctk.CTk):
         except ValueError:
             pass
         return DEFAULT_PORT
+
+    def _start_server_if_stopped(self) -> None:
+        if not self.engine.is_running:
+            self._toggle_server()
+
+    def _on_startup_toggle(self) -> None:
+        desired = self.startup_var.get()
+        ok, message = set_windows_startup_enabled(desired)
+        if ok:
+            self.engine.log(message)
+        else:
+            # Revert toggle visually if registry write failed.
+            self.startup_var.set(is_windows_startup_enabled())
+            self.engine.log(message, "ERROR")
 
     def _toggle_server(self) -> None:
         if self.engine.is_running:
@@ -1427,6 +2099,63 @@ class DuoScreenApp(ctk.CTk):
         self._update_qr_and_url()
         self.engine.log(f"Refreshed network interfaces. Selected {self._selected_ip}")
 
+    def _highlight_display_mode(self, active_mode: str) -> None:
+        for key, btn in self.mode_buttons.items():
+            if key == active_mode:
+                btn.configure(fg_color="#2563EB", hover_color="#1D4ED8", text_color="#FFFFFF")
+            else:
+                btn.configure(fg_color="#1E293B", hover_color="#334155", text_color="#CBD5E1")
+
+    def _on_display_mode_clicked(self, mode: str) -> None:
+        label = DISPLAY_MODES[mode][0]
+        self.mode_note_label.configure(text=f"Switching to {label}...", text_color="#38BDF8")
+        self.engine.set_display_mode(mode)
+
+    def _show_virtual_display_guide(self) -> None:
+        win = ctk.CTkToplevel(self)
+        win.title("Enable True Extend / Second Screen Only")
+        win.geometry("500x320")
+        win.resizable(False, False)
+        win.configure(fg_color="#0B1120")
+        win.grab_set()
+
+        card = ctk.CTkFrame(win, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1E293B")
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        ctk.CTkLabel(
+            card,
+            text="True Extend & Second Screen Only",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color="#F8FAFC",
+        ).pack(anchor="w", padx=18, pady=(16, 6))
+
+        guide = (
+            "Windows requires a 2nd display device to extend your desktop or turn off the PC screen.\n\n"
+            "• Duplicate Screen works immediately with 1 monitor (mirrors your PC screen to your phone).\n\n"
+            "• To unlock Extend & Second Screen Only without a physical monitor, pick either option:\n"
+            "   1. Install a free Windows Virtual Display Driver (e.g., Virtual-Display-Driver / IddSampleDriver).\n"
+            "   2. Plug an inexpensive HDMI / DisplayPort dummy plug into your PC.\n\n"
+            "After adding it, click 'Detect' next to Capture Display, then choose Extend or Second Only."
+        )
+        ctk.CTkLabel(
+            card,
+            text=guide,
+            font=ctk.CTkFont(size=12),
+            text_color="#CBD5E1",
+            justify="left",
+            wraplength=432,
+        ).pack(anchor="w", padx=18, pady=(0, 14))
+
+        ctk.CTkButton(
+            card,
+            text="Got It",
+            width=100,
+            height=34,
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=win.destroy,
+        ).pack(anchor="e", padx=18, pady=(0, 14))
+
     def _refresh_monitors(self) -> None:
         monitors = self.engine.refresh_monitors()
         labels = [m["label"] for m in monitors]
@@ -1434,7 +2163,18 @@ class DuoScreenApp(ctk.CTk):
         idx = self.engine.config.monitor_index
         if 0 <= idx < len(labels):
             self.monitor_menu.set(labels[idx])
-        self.engine.log(f"Detected {max(1, len(monitors) - 1)} monitor(s).")
+        connected = int(self.engine.topology.get("connected_count", 1))
+        note = (
+            f"Detected {connected} display(s) — Extend & Second Only are ready."
+            if connected >= 2
+            else "1 display detected — Duplicate works now; Extend / Second Only need a 2nd or virtual display."
+        )
+        self.mode_note_label.configure(
+            text=note,
+            text_color="#94A3B8" if connected >= 2 else "#FBBF24",
+        )
+        self._highlight_display_mode(self.engine.config.display_mode)
+        self.engine.log(f"Detected {connected} Windows display(s), {max(1, len(monitors) - 1)} active surface(s).")
 
     def _on_monitor_selected(self, label: str) -> None:
         for m in self.engine.monitors:
@@ -1556,6 +2296,23 @@ class DuoScreenApp(ctk.CTk):
                 idx = payload
                 if 0 <= idx < len(self.engine.monitors):
                     self.monitor_menu.set(self.engine.monitors[idx]["label"])
+            elif kind == "display_mode_updated":
+                mode = payload.get("mode", self.engine.config.display_mode)
+                self._highlight_display_mode(mode)
+                labels = [m["label"] for m in self.engine.monitors]
+                if labels:
+                    self.monitor_menu.configure(values=labels)
+                    idx = payload.get("monitor_index", self.engine.config.monitor_index)
+                    if 0 <= idx < len(labels):
+                        self.monitor_menu.set(labels[idx])
+                note = payload.get("note", "")
+                if note:
+                    ok = bool(payload.get("ok", True))
+                    needs_tip = bool(payload.get("needs_virtual_tip"))
+                    color = "#34D399" if ok else ("#FBBF24" if needs_tip else "#F87171")
+                    self.mode_note_label.configure(text=note, text_color=color)
+                if payload.get("needs_virtual_tip"):
+                    self._show_virtual_display_guide()
             elif kind == "settings_changed":
                 if "fps" in payload:
                     self.fps_slider.set(payload["fps"])
@@ -1583,7 +2340,13 @@ class DuoScreenApp(ctk.CTk):
 
 
 def main() -> None:
-    app = DuoScreenApp()
+    # Ensure pythonw.exe (no attached console) never crashes on stdout/stderr access.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    autostart = "--autostart" in sys.argv[1:]
+    app = DuoScreenApp(autostart=autostart)
     app.mainloop()
 
 
